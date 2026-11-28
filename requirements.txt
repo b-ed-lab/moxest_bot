@@ -1,0 +1,5 @@
+# Для варианта без Premium (userbot.py)
+telethon==1.46.0
+
+# Для варианта с Telegram Premium (bot.py)
+aiogram==3.34.0

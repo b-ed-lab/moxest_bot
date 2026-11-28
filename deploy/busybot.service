@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram busy auto-reply bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/tg-busy-bot
+# userbot.py — вариант без Premium, bot.py — вариант с Premium
+ExecStart=/opt/tg-busy-bot/.venv/bin/python /opt/tg-busy-bot/userbot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
