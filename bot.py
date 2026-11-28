@@ -197,8 +197,8 @@ def build_router() -> Router:
     router = Router(name="busybot")
     router.business_connection.register(on_business_connection)
     router.business_message.register(on_business_message)
-    router.message.register(on_command, F.text.startswith("/"))
     router.message.register(add_by_forward, F.forward_origin)
+    router.message.register(on_command, F.text.startswith("/"))
     router.message.register(fallback, F.chat.type == ChatType.PRIVATE)
     return router
 
