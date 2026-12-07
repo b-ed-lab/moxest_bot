@@ -2,8 +2,23 @@
 
 from __future__ import annotations
 
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+
 from logic import MODE_ALL, MODE_EXCEPT, MODE_ONLY, MODES
 from storage import Store, normalize_username
+
+BUSY_MAX_SEC = 7 * 24 * 3600
+
+_UNITS = {
+    "": 60,
+    "m": 60, "min": 60, "м": 60, "мин": 60, "минут": 60, "минуты": 60,
+    "h": 3600, "ч": 3600, "час": 3600, "часа": 3600, "часов": 3600,
+    "d": 86400, "д": 86400, "день": 86400, "дня": 86400, "дней": 86400,
+}
+_DURATION_PART = re.compile(r"(\d+)([a-zа-яё]*)")
 
 HELP = """Я автоответчик для твоих личных чатов.
 
@@ -24,13 +39,57 @@ HELP = """Я автоответчик для твоих личных чатов.
 /cooldown 60 — не чаще одного автоответа в 60 минут одному человеку (0 — всегда)
 /quiet 30 — молчать 30 минут в чате, где ты ответил сам
 /preview — показать текст автоответа
-/reset — сбросить паузы и отвечать снова сразу"""
+/reset — сбросить паузы и отвечать снова сразу
+/busy 2h — включить автоответ на 2 часа, потом он выключится сам
+   (можно 30m, 1h30m, 2ч, 1д; /busy — сколько осталось; /busy off — снять)
+
+Только для варианта без Premium:
+/spam 10 — ответь этим на любое сообщение (голосовое, стикер, текст, фото) в любом чате,
+   и его копия уйдёт туда 10 раз (не больше 50); /spam 10 текст — повторить текст
+/antidelete on|off — присылать сюда сообщения, которые собеседник удалил в личке"""
 
 UNKNOWN = "Не понял команду. Что я умею — /help"
 
 
 def describe_mode(store: Store) -> str:
     return MODES.get(store.mode, store.mode)
+
+
+def parse_duration(raw: str) -> int | None:
+    """«2h», «30m», «1h30m», «2ч», «90» (минуты) → секунды. None — не понял."""
+    text = raw.lower().replace(" ", "")
+    total = 0
+    pos = 0
+    for match in _DURATION_PART.finditer(text):
+        unit = _UNITS.get(match.group(2))
+        if match.start() != pos or unit is None:
+            return None
+        total += int(match.group(1)) * unit
+        pos = match.end()
+    if pos != len(text) or total <= 0:
+        return None
+    return total
+
+
+def format_duration(seconds: float) -> str:
+    minutes = max(1, round(seconds / 60))
+    days, rest = divmod(minutes, 1440)
+    hours, minutes = divmod(rest, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} д")
+    if hours:
+        parts.append(f"{hours} ч")
+    if minutes:
+        parts.append(f"{minutes} мин")
+    return " ".join(parts)
+
+
+def clock(ts: float, now: float) -> str:
+    moment = datetime.fromtimestamp(ts)
+    if moment.date() == datetime.fromtimestamp(now).date():
+        return moment.strftime("%H:%M")
+    return moment.strftime("%d.%m %H:%M")
 
 
 def parse_targets(raw: str) -> tuple[list[int], list[str], list[str]]:
@@ -82,14 +141,20 @@ def remove_people(store: Store, raw: str) -> str:
     return "\n".join(lines)
 
 
-def status(store: Store) -> str:
+def status(store: Store, now: float) -> str:
     targets = store.list_targets()
+    on = store.is_on(now)
+    state = f"Автоответы: {'включены' if on else 'выключены'}"
+    until = store.busy_until
+    if on and until is not None:
+        state += f" до {clock(until, now)} (ещё {format_duration(until - now)})"
     lines = [
-        f"Автоответы: {'включены' if store.enabled else 'выключены'}",
+        state,
         f"Режим: {describe_mode(store)}",
         f"Людей в списке: {len(targets)}",
         f"Пауза между автоответами одному человеку: {store.cooldown_min} мин",
         f"Пауза после твоего ответа вручную: {store.quiet_min} мин",
+        f"Сохранение удалённых сообщений: {'включено' if store.antidelete else 'выключено'}",
         "",
         f"Текст: {store.text}",
     ]
@@ -154,12 +219,61 @@ def set_quiet(store: Store, raw: str) -> str:
 
 def turn_on(store: Store) -> str:
     store.enabled = True
+    store.busy_until = None
     return f"Автоответы включены. Режим: {describe_mode(store)}"
 
 
 def turn_off(store: Store) -> str:
     store.enabled = False
+    store.busy_until = None
     return "Автоответы выключены."
+
+
+def set_busy(store: Store, raw: str, now: float) -> str:
+    value = raw.lower()
+    if value in ("off", "stop", "выкл", "0"):
+        return turn_off(store)
+    if not value:
+        until = store.busy_until
+        if until is not None and store.is_on(now):
+            return (
+                f"Занят до {clock(until, now)}, осталось {format_duration(until - now)}.\n"
+                "Снять раньше: /busy off"
+            )
+        return (
+            "Включить автоответ на время: /busy 2h, /busy 30m, /busy 1h30m (или 2ч, 30мин).\n"
+            "Когда время выйдет, автоответы выключатся сами."
+        )
+    seconds = parse_duration(value)
+    if seconds is None:
+        return "Не понял время. Примеры: /busy 2h, /busy 30m, /busy 1h30m, /busy 2ч"
+    seconds = min(seconds, BUSY_MAX_SEC)
+    store.enabled = True
+    store.busy_until = now + seconds
+    return (
+        f"Занят до {clock(now + seconds, now)} ({format_duration(seconds)}). "
+        f"Пока что буду {describe_mode(store)}, потом автоответы выключатся сами.\n"
+        "Снять раньше: /busy off"
+    )
+
+
+def set_antidelete(store: Store, raw: str) -> str:
+    value = raw.lower()
+    if value in ("on", "вкл"):
+        store.antidelete = True
+        return (
+            "Сохраняю удалённые: если собеседник удалит сообщение в личке у всех, "
+            "пришлю его в «Избранное»."
+        )
+    if value in ("off", "выкл"):
+        store.antidelete = False
+        for path in store.prune_messages(float("inf")):
+            Path(path).unlink(missing_ok=True)
+        return "Больше не сохраняю удалённые сообщения, сохранённые копии стёр."
+    return (
+        f"Сохранение удалённых сообщений: {'включено' if store.antidelete else 'выключено'}.\n"
+        "/antidelete on или /antidelete off"
+    )
 
 
 def reset(store: Store) -> str:
@@ -167,11 +281,13 @@ def reset(store: Store) -> str:
     return "Паузы сброшены, следующему сообщению отвечу сразу."
 
 
-def run_command(store: Store, text: str) -> str | None:
+def run_command(store: Store, text: str, now: float | None = None) -> str | None:
     """Выполняет команду и возвращает ответ. None — это не команда или команда незнакомая."""
     text = (text or "").strip()
     if not text.startswith("/"):
         return None
+    now = time.time() if now is None else now
+    store.expire_busy(now)
     head, _, raw = text.partition(" ")
     name = head[1:].split("@", 1)[0].lower()
     raw = raw.strip()
@@ -179,7 +295,11 @@ def run_command(store: Store, text: str) -> str | None:
     if name in ("start", "help"):
         return HELP
     if name == "status":
-        return status(store)
+        return status(store, now)
+    if name == "busy":
+        return set_busy(store, raw, now)
+    if name == "antidelete":
+        return set_antidelete(store, raw)
     if name == "on":
         return turn_on(store)
     if name == "off":

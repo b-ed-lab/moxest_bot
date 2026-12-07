@@ -69,3 +69,26 @@ def test_chat_state_and_reset(store):
     store.reset_cooldowns()
     assert store.chat_state(5) == (None, 200.0)
     assert store.chat_state(999) == (None, None)
+
+
+def test_saved_messages_pop_once_and_prune(store):
+    store.save_message(msg_id=10, chat_id=5, ts=100.0, sender="Аня", text="привет")
+    store.save_message(msg_id=11, chat_id=5, ts=200.0, media="фото", file_path="a.jpg")
+    store.save_message(msg_id=12, chat_id=6, ts=300.0, text="старое?")
+
+    popped = store.pop_messages([10, 99])
+    assert [(m.msg_id, m.sender, m.text) for m in popped] == [(10, "Аня", "привет")]
+    assert store.pop_messages([10]) == []
+
+    assert store.prune_messages(250.0) == ["a.jpg"]
+    assert [m.msg_id for m in store.pop_messages([11, 12])] == [12]
+
+
+def test_busy_until_survives_reopen(tmp_path):
+    first = Store(tmp_path / "db.sqlite3")
+    first.busy_until = 12345.5
+    first.close()
+    second = Store(tmp_path / "db.sqlite3")
+    assert second.busy_until == 12345.5
+    assert second.antidelete is True
+    second.close()

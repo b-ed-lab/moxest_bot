@@ -121,7 +121,7 @@ async def on_business_message(message: Message, bot: Bot, store: Store, config: 
 
     last_reply_ts, owner_last_ts = store.chat_state(message.chat.id)
     decision = decide(
-        enabled=store.enabled,
+        enabled=store.is_on(now),
         mode=store.mode,
         in_list=store.matches(sender.id, sender.username),
         now=now,
@@ -181,6 +181,7 @@ async def set_commands(bot: Bot) -> None:
             BotCommand(command="status", description="Текущие настройки"),
             BotCommand(command="on", description="Включить автоответы"),
             BotCommand(command="off", description="Выключить автоответы"),
+            BotCommand(command="busy", description="Автоответ на время, например /busy 2h"),
             BotCommand(command="mode", description="Кому отвечать"),
             BotCommand(command="list", description="Список людей"),
             BotCommand(command="add", description="Добавить человека"),

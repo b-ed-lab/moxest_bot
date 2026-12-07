@@ -30,6 +30,17 @@ class Target:
         return " / ".join(parts) if parts else "?"
 
 
+@dataclass(frozen=True)
+class SavedMessage:
+    msg_id: int
+    chat_id: int
+    sender: str | None
+    text: str | None
+    media: str | None
+    file_path: str | None
+    ts: float
+
+
 def normalize_username(value: str) -> str:
     return value.strip().lstrip("@").lower()
 
@@ -62,6 +73,18 @@ class Store:
                 last_reply_ts REAL,
                 owner_last_ts REAL
             );
+            CREATE TABLE IF NOT EXISTS messages (
+                msg_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                sender TEXT,
+                text TEXT,
+                media TEXT,
+                file_path TEXT,
+                ts REAL NOT NULL,
+                PRIMARY KEY (chat_id, msg_id)
+            );
+            CREATE INDEX IF NOT EXISTS messages_msg_id ON messages (msg_id);
+            CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts);
             """
         )
         self.db.commit()
@@ -73,6 +96,7 @@ class Store:
             "text": default_text,
             "cooldown_min": str(DEFAULT_COOLDOWN_MIN),
             "quiet_min": str(DEFAULT_QUIET_MIN),
+            "antidelete": "1",
         }
         for key, value in defaults.items():
             self.db.execute(
@@ -133,6 +157,41 @@ class Store:
     @quiet_min.setter
     def quiet_min(self, value: int) -> None:
         self.set("quiet_min", str(value))
+
+    @property
+    def busy_until(self) -> float | None:
+        value = self.get("busy_until")
+        return float(value) if value else None
+
+    @busy_until.setter
+    def busy_until(self, value: float | None) -> None:
+        if value is None:
+            self.db.execute("DELETE FROM settings WHERE key = 'busy_until'")
+            self.db.commit()
+        else:
+            self.set("busy_until", repr(float(value)))
+
+    def is_on(self, now: float) -> bool:
+        """Включены ли автоответы с учётом временного режима /busy."""
+        until = self.busy_until
+        return self.enabled and (until is None or now < until)
+
+    def expire_busy(self, now: float) -> bool:
+        """Выключает автоответы, если время /busy вышло. True — только что выключили."""
+        until = self.busy_until
+        if until is None or now < until:
+            return False
+        self.busy_until = None
+        self.enabled = False
+        return True
+
+    @property
+    def antidelete(self) -> bool:
+        return self.get("antidelete", "1") == "1"
+
+    @antidelete.setter
+    def antidelete(self, value: bool) -> None:
+        self.set("antidelete", "1" if value else "0")
 
     @property
     def owner_id(self) -> int | None:
@@ -230,6 +289,56 @@ class Store:
     def reset_cooldowns(self) -> None:
         self.db.execute("UPDATE chats SET last_reply_ts = NULL")
         self.db.commit()
+
+    # --- копии входящих сообщений (для удалённых) ---
+
+    def save_message(
+        self,
+        *,
+        msg_id: int,
+        chat_id: int,
+        ts: float,
+        sender: str | None = None,
+        text: str | None = None,
+        media: str | None = None,
+        file_path: str | None = None,
+    ) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO messages "
+            "(msg_id, chat_id, sender, text, media, file_path, ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (msg_id, chat_id, sender, text, media, file_path, ts),
+        )
+        self.db.commit()
+
+    def pop_messages(self, msg_ids: list[int]) -> list[SavedMessage]:
+        """Достаёт сохранённые сообщения по id и забывает их."""
+        if not msg_ids:
+            return []
+        placeholders = ",".join("?" * len(msg_ids))
+        rows = self.db.execute(
+            f"SELECT * FROM messages WHERE msg_id IN ({placeholders}) ORDER BY ts", msg_ids
+        ).fetchall()
+        self.db.execute(f"DELETE FROM messages WHERE msg_id IN ({placeholders})", msg_ids)
+        self.db.commit()
+        return [
+            SavedMessage(
+                r["msg_id"], r["chat_id"], r["sender"], r["text"], r["media"], r["file_path"], r["ts"]
+            )
+            for r in rows
+        ]
+
+    def prune_messages(self, older_than: float) -> list[str]:
+        """Удаляет старые копии. Возвращает пути файлов, которые больше не нужны."""
+        paths = [
+            r["file_path"]
+            for r in self.db.execute(
+                "SELECT file_path FROM messages WHERE ts < ? AND file_path IS NOT NULL",
+                (older_than,),
+            )
+        ]
+        self.db.execute("DELETE FROM messages WHERE ts < ?", (older_than,))
+        self.db.commit()
+        return paths
 
     def close(self) -> None:
         self.db.close()

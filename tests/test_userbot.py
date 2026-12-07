@@ -6,7 +6,17 @@ import pytest
 
 from logic import MODE_EXCEPT, MODE_ONLY
 from storage import Store
-from userbot import TELEGRAM_SERVICE_ID, AutoResponder, control_answer
+from telethon.errors import FloodWaitError
+
+from userbot import (
+    SPAM_DEFAULT,
+    SPAM_MAX,
+    TELEGRAM_SERVICE_ID,
+    AutoResponder,
+    burst,
+    control_answer,
+    parse_spam,
+)
 
 FRIEND_ID = 2002
 STRANGER_ID = 3003
@@ -116,7 +126,7 @@ def test_handlers_register_on_a_real_telethon_client(tmp_path):
     store = Store(tmp_path / "db.sqlite3")
     client = TelegramClient(str(tmp_path / "session"), 12345, "0" * 32)
     register_handlers(client, store, AutoResponder(store, FakeSender()), me_id=1)
-    assert len(client.list_event_handlers()) == 2
+    assert len(client.list_event_handlers()) == 3
     store.close()
 
 
@@ -127,3 +137,51 @@ def test_control_chat_only_reacts_to_commands(tmp_path):
     assert store.enabled is False
     assert control_answer(store, "/чтотонепонятное").startswith("Не понял команду")
     store.close()
+
+
+def test_parse_spam():
+    assert parse_spam("/spam 7") == (7, "")
+    assert parse_spam("/SPAM") == (SPAM_DEFAULT, "")
+    assert parse_spam("/spam 1000") == (SPAM_MAX, "")
+    assert parse_spam("/spam 0") == (1, "")
+    assert parse_spam("/spam 5 я люблю тебя") == (5, "я люблю тебя")
+    assert parse_spam("/spam ааа") == (SPAM_DEFAULT, "ааа")
+    assert parse_spam("/spamm 5") is None
+    assert parse_spam("привет") is None
+
+
+@pytest.mark.asyncio
+async def test_burst_sends_count_times_and_waits_out_short_flood():
+    calls: list[int] = []
+    pauses: list[float] = []
+
+    async def send_one() -> None:
+        calls.append(1)
+        if len(calls) == 2:
+            raise FloodWaitError(request=None, capture=3)
+
+    async def sleep(sec: float) -> None:
+        pauses.append(sec)
+
+    assert await burst(send_one, 3, delay=0.5, sleep=sleep) == 3
+    assert len(calls) == 4
+    assert pauses == [0.5, 3, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_burst_stops_on_long_flood_wait():
+    async def send_one() -> None:
+        raise FloodWaitError(request=None, capture=600)
+
+    async def sleep(sec: float) -> None:
+        raise AssertionError("не должен ждать 10 минут")
+
+    assert await burst(send_one, 5, sleep=sleep) == 0
+
+def test_format_deleted_message():
+    from storage import SavedMessage
+    from userbot import format_deleted
+
+    text = format_deleted(SavedMessage(1, 5, "Аня (@anya)", "секрет", "фото", None, 0.0))
+    assert text.startswith("Аня (@anya) удалил(а) сообщение от ")
+    assert "[фото]" in text and text.endswith("секрет")

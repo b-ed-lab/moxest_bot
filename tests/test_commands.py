@@ -86,3 +86,61 @@ def test_help_lists_main_commands(store):
     help_text = run_command(store, "/help")
     for command in ("/mode only", "/add", "/text", "/cooldown"):
         assert command in help_text
+
+
+def test_parse_duration():
+    from commands import parse_duration
+
+    assert parse_duration("2h") == 7200
+    assert parse_duration("30m") == 1800
+    assert parse_duration("1h30m") == 5400
+    assert parse_duration("1 ч 30 мин") == 5400
+    assert parse_duration("90") == 5400
+    assert parse_duration("1д") == 86400
+    assert parse_duration("скоро") is None
+    assert parse_duration("2x") is None
+    assert parse_duration("0") is None
+
+
+def test_busy_turns_on_for_a_while_and_expires(store):
+    store.enabled = False
+    answer = run_command(store, "/busy 2h", now=1000.0)
+    assert "2 ч" in answer
+    assert store.is_on(1000.0 + 7199) is True
+    assert store.is_on(1000.0 + 7200) is False
+    assert "осталось 1 ч" in run_command(store, "/busy", now=1000.0 + 3600)
+
+    assert store.expire_busy(1000.0 + 7200) is True
+    assert store.enabled is False
+    assert store.busy_until is None
+    assert store.expire_busy(1000.0 + 9000) is False
+
+
+def test_busy_off_and_on_cancel_the_timer(store):
+    run_command(store, "/busy 30m", now=0.0)
+    assert run_command(store, "/busy off", now=10.0) == "Автоответы выключены."
+    assert store.busy_until is None
+
+    run_command(store, "/busy 30m", now=0.0)
+    run_command(store, "/on", now=10.0)
+    assert store.busy_until is None
+    assert store.is_on(10_000.0) is True
+
+
+def test_busy_rejects_nonsense(store):
+    assert "Не понял время" in run_command(store, "/busy когда-нибудь")
+    assert store.busy_until is None
+
+
+def test_antidelete_toggle_wipes_saved_copies(store, tmp_path):
+    media = tmp_path / "photo.jpg"
+    media.write_bytes(b"x")
+    store.save_message(msg_id=1, chat_id=5, ts=1.0, text="hi", file_path=str(media))
+
+    assert "Больше не сохраняю" in run_command(store, "/antidelete off")
+    assert store.antidelete is False
+    assert store.pop_messages([1]) == []
+    assert not media.exists()
+
+    run_command(store, "/antidelete on")
+    assert store.antidelete is True
